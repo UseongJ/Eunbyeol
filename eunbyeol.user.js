@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Eunbyeol Image Restorer
 // @namespace    eunbyeol
-// @version      0.4.3
+// @version      0.4.4
 // @description  Restore persona images in live responses and reopened conversations
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -245,16 +245,40 @@
         const reader=response.body.getReader(), decoder=new TextDecoder();
         let buffer='', text='', mid=null,id=initialId,role=null, received=0;
         const rows=[];
+        let liveTimer=0, liveRows=[], liveStarted=0;
+        const liveMounted=new Set();
+        function tryLive(){
+            liveTimer=0;
+            if ((id||initialId) && routeId() && (id||initialId)!==routeId()) return;
+            let pending=false;
+            for(const r of liveRows){
+                if(liveMounted.has(marker(r)))continue;
+                const t=findTarget(r,existing);
+                if(t && mount(t,r))liveMounted.add(marker(r));
+                else pending=true;
+            }
+            if(pending && performance.now()-liveStarted<15000)liveTimer=setTimeout(tryLive,120);
+        }
+        function queueLive(){
+            if(role!=='assistant'||!mid)return;
+            const found=images(text);
+            if(!found.length)return;
+            clearProgress();
+            for(const h of found)void load(h.state).catch(()=>{});
+            liveRows=found.filter(h=>h.top || h.preview.length>=24).map(h=>({...h,mid,tail:false}));
+            if(!liveStarted)liveStarted=performance.now();
+            if(!liveTimer)liveTimer=setTimeout(tryLive,30);
+        }
         function flush(){if(role==='assistant' && mid) rows.push(...images(text).map(h=>({...h,mid})));text='';}
         function remember(obj){
             if(!obj||typeof obj!=='object')return;
             id=validId(obj.conversation_id)||id;
             const m=obj.message;if(!m)return;
             const next=validId(m.id);
-            if(next && next!==mid){flush();mid=next;role=m.author?.role;}
+            if(next && next!==mid){flush();clearTimeout(liveTimer);liveTimer=0;liveRows=[];liveStarted=0;mid=next;role=m.author?.role;}
             if(m.author?.role)role=m.author.role;
             if(role==='tool')showProgress('업무중');
-            if(role==='assistant' && typeof m.content?.parts?.[0]==='string')text=m.content.parts[0];
+            if(role==='assistant' && typeof m.content?.parts?.[0]==='string'){text=m.content.parts[0];queueLive();}
         }
         showProgress('고민');
         try {
@@ -273,14 +297,14 @@
                         if(role==='assistant' && p.p==='/message/content/parts/0' && typeof p.v==='string'){
                             if(p.o==='append')text+=p.v;else if(['replace','add'].includes(p.o))text=p.v;
                             if(text.length>1000000)text=text.slice(0,1000000);
-                            if(header(text))clearProgress();
+                            queueLive();
                         }
                     }
                 }
             }
         }catch(e){warn('Stream error:',e);}
         finally{
-            flush();clearProgress();reader.cancel().catch(()=>{});
+            clearTimeout(liveTimer);flush();clearProgress();reader.cancel().catch(()=>{});
             id=id||routeId();
             if(id&&rows.length){save(id,rows);scheduleRestore(id);}
             if(id===routeId())for(const r of rows){const t=findTarget(r,existing);if(t)mount(t,r);}
@@ -313,11 +337,11 @@
     }
     wrappedFetch.__eunbyeolWrapped=true;
     PAGE.fetch=wrappedFetch;
-    log('Initialized v0.4.3; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
+    log('Initialized v0.4.4; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
     const onRoute=()=>{ const id=routeId(); if(id!==activeRoute) { activeRoute=id; clearTimeout(restoreTimer); restoreTimer=0; if(id) scheduleRestore(id); } };
     PAGE.addEventListener('popstate',onRoute);
     try { PAGE.navigation?.addEventListener('navigatesuccess',onRoute); } catch {}
-    const start=()=>{scheduleRestore();watchDOM();};
+    const start=()=>{scheduleRestore();watchDOM();for(const state of ['고민','업무중'])void load(state).catch(()=>{});};
     if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',start,{once:true});
     else start();
 })();
