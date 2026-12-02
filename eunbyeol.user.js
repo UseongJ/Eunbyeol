@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Eunbyeol Image Restorer
 // @namespace    eunbyeol
-// @version      0.4.1
+// @version      0.4.2
 // @description  Restore persona images in live responses and reopened conversations
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -214,23 +214,62 @@
             if (routeId() === id) scheduleRestore(id);
         } catch (e) { warn('History inspection failed:',e); }
     }
-    let progress=null;
+    let progress=null, progressObserver=null, progressFrame=0;
+    function progressAnchor() {
+        const area=root(); if(!area) return null;
+        const labels=/^(?:생각\s*중(?:입니다)?|사고\s*중|작업\s*중|검색\s*중|웹\s*검색\s*중|Thinking|Working|Searching(?: the web)?|Researching)(?:[.…\s]*)$/i;
+        const candidates=area.querySelectorAll('[role="status"],[aria-live],button,span,p,div');
+        for(let i=candidates.length-1;i>=0;i--){
+            const el=candidates[i];
+            if(el.closest('pre,code,textarea,[contenteditable="true"],[data-message-author-role="user"],.eunbyeol-progress'))continue;
+            if(el.childElementCount>3 || !labels.test((el.textContent||'').trim()))continue;
+            if(!el.getClientRects().length)continue;
+            let anchor=el.closest('button,[role="status"]')||el;
+            // Prefer a block-level status row rather than inserting inside text.
+            while(anchor.parentElement && anchor.parentElement!==area &&
+                ['SPAN','BUTTON'].includes(anchor.tagName)) anchor=anchor.parentElement;
+            if(anchor.parentElement && anchor!==area)return anchor;
+        }
+        return null;
+    }
+    function placeProgress(){
+        if(!progress)return;
+        const anchor=progressAnchor();
+        if(anchor && progress.nextElementSibling!==anchor)anchor.before(progress);
+    }
+    function queueProgress(){
+        if(progressFrame)return;
+        progressFrame=requestAnimationFrame(()=>{progressFrame=0;placeProgress();});
+    }
     function showProgress(state) {
         if (!document.body) return;
         if (!progress) {
             progress=document.createElement('div');
-            progress.style.cssText='position:fixed;bottom:100px;right:20px;width:180px;max-width:25vw;z-index:1000;pointer-events:none;';
-            document.body.append(progress);
+            progress.className='eunbyeol-progress';
+            progress.style.cssText='display:block;width:'+WIDTH+'px;max-width:100%;aspect-ratio:1276/704;margin:0 0 14px;border-radius:10px;overflow:hidden;pointer-events:none;';
+            progressObserver=new MutationObserver(changes=>{
+                if(changes.some(c=>!progress?.contains(c.target)))queueProgress();
+            });
+            progressObserver.observe(root()||document.body,{childList:true,subtree:true,characterData:true});
+            placeProgress();
         }
-        const box=progress; box.dataset.state=state;
+        const box=progress;
+        if(box.dataset.state===state)return;
+        box.dataset.state=state;
         load(state).then(source=>{
             if(progress!==box || box.dataset.state!==state) return;
             const c=document.createElement('canvas'); c.width=source.width;c.height=source.height;
-            c.style.cssText='width:100%;height:auto;border-radius:10px;';
+            c.style.cssText='display:block;width:100%;height:auto;border-radius:10px;';
+            c.setAttribute('role','img');c.setAttribute('aria-label','은별: '+state);
             c.getContext('2d').drawImage(source,0,0);box.replaceChildren(c);
-        }).catch(()=>{});
+            placeProgress();
+        }).catch(e=>warn('Progress image error:',e));
     }
-    function clearProgress(){progress?.remove();progress=null;}
+    function clearProgress(){
+        progressObserver?.disconnect();progressObserver=null;
+        if(progressFrame)cancelAnimationFrame(progressFrame);progressFrame=0;
+        progress?.remove();progress=null;
+    }
     async function inspectStream(response,existing,initialId) {
         if (!response.body) return;
         const reader=response.body.getReader(), decoder=new TextDecoder();
@@ -304,7 +343,7 @@
     }
     wrappedFetch.__eunbyeolWrapped=true;
     PAGE.fetch=wrappedFetch;
-    log('Initialized v0.4.1; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
+    log('Initialized v0.4.2; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
     const onRoute=()=>{ const id=routeId(); if(id!==activeRoute) { activeRoute=id; clearTimeout(restoreTimer); restoreTimer=0; if(id) scheduleRestore(id); } };
     PAGE.addEventListener('popstate',onRoute);
     try { PAGE.navigation?.addEventListener('navigatesuccess',onRoute); } catch {}
