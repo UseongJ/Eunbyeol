@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Eunbyeol Image Restorer
 // @namespace    eunbyeol
-// @version      0.4.1
+// @version      0.4.2
 // @description  Restore persona images in live responses and reopened conversations
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
