@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Eunbyeol Image Restorer
 // @namespace    eunbyeol
-// @version      0.4.4
+// @version      0.4.5
 // @description  Restore persona images in live responses and reopened conversations
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -326,18 +326,30 @@
                 }
             }
         } catch { mode=''; }
-        const result=Reflect.apply(originalFetch,PAGE,args);
+        let pendingBox=null;
+        if(mode==='stream'){
+            showProgress('고민');
+            pendingBox=progress;
+        }
+        const clearPending=()=>{if(pendingBox && progress===pendingBox)clearProgress();};
+        let result;
+        try { result=Reflect.apply(originalFetch,PAGE,args); }
+        catch(e){clearPending();throw e;}
         if(mode) result.then(res=>{
-            if(!res.ok) return;
+            if(!res.ok){clearPending();return;}
             const type=res.headers.get('content-type')||'';
-            if(mode==='stream' && type.includes('text/event-stream')) { log('Stream connected'); void inspectStream(res.clone(),existing,id); }
+            if(mode==='stream'){
+                if(type.includes('text/event-stream') && res.body){
+                    log('Stream connected'); void inspectStream(res.clone(),existing,id);
+                } else clearPending();
+            }
             if(mode==='history' && type.includes('json')) { log('History connected'); void inspectHistory(res.clone(),id); }
-        }).catch(e=>warn('Inspection error:',e));
+        }).catch(e=>{clearPending();warn('Inspection error:',e);});
         return result;
     }
     wrappedFetch.__eunbyeolWrapped=true;
     PAGE.fetch=wrappedFetch;
-    log('Initialized v0.4.4; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
+    log('Initialized v0.4.5; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
     const onRoute=()=>{ const id=routeId(); if(id!==activeRoute) { activeRoute=id; clearTimeout(restoreTimer); restoreTimer=0; if(id) scheduleRestore(id); } };
     PAGE.addEventListener('popstate',onRoute);
     try { PAGE.navigation?.addEventListener('navigatesuccess',onRoute); } catch {}
