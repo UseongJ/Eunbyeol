@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Eunbyeol Image Restorer
 // @namespace    eunbyeol
-// @version      0.4.6
+// @version      0.4.7
 // @description  Restore persona images in live responses and reopened conversations
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -18,7 +18,7 @@
 // ==/UserScript==
 (() => {
     'use strict';
-    const DEBUG = true;
+    const DEBUG = false;
     const WIDTH = 1276;
     const BASE = 'https://eunbyeol.pages.dev/';
     const CLASS = 'eunbyeol-restored-image';
@@ -104,18 +104,36 @@
     }
     function findTarget(r, existing) {
         const area=root(); if (!area) return null;
-        const exact=validId(r.mid) && area.querySelector('[data-message-id="'+r.mid+'"]');
+        const mid=validId(r.mid);
+        const exact=mid && (
+            area.querySelector('[data-response-body="'+mid+'"]') ||
+            area.querySelector('[data-message-author-role="assistant"][data-message-id="'+mid+'"]') ||
+            area.querySelector('[data-chatgpt-assistant-response][data-chatgpt-search-message-ids~="'+mid+'"] [data-response-body]') ||
+            area.querySelector('[data-chatgpt-selection-message-id="'+mid+'"]') ||
+            area.querySelector('[data-message-id="'+mid+'"]')
+        );
         const scope=exact || area;
         const needle=norm(r.preview).slice(0,32);
         if (exact && (r.top || r.slot==null || r.tail)) return exact;
         if (!needle) return null;
         const hits=[];
         for (const el of scope.querySelectorAll(selector)) {
-            if (existing?.has(el) || blocked(el)) continue;
+            if ((!exact && existing?.has(el)) || blocked(el)) continue;
+            if (!exact && !el.closest('[data-chatgpt-assistant-response],[data-message-author-role="assistant"],[data-response-body]')) continue;
             if (el.tagName==='DIV' && el.querySelector(selector)) continue;
             if (norm(el.textContent).startsWith(needle)) hits.push(el);
         }
-        return hits.length===1 ? hits[0] : null;
+        if(hits.length===1){
+            const hit=hits[0];
+            if(r.top || r.slot==null)return hit.closest('[data-response-body],[data-message-author-role="assistant"]')||hit;
+            return hit;
+        }
+        if(exact && !r.top && !r.tail){
+            const headingNeedle=needle.split(' ').slice(0,4).join(' ');
+            const headings=[...scope.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(el=>!blocked(el)&&norm(el.textContent).startsWith(headingNeedle)&&headingNeedle.length>=8);
+            if(headings.length===1)return headings[0];
+        }
+        return null;
     }
     function marker(r) { return (r.mid || r.state + ':' + r.preview) + ':' + (r.slot||0); }
     function mount(target, r) {
@@ -172,7 +190,7 @@
         const mounted=new Set([...area.querySelectorAll('.'+CLASS)].map(e=>e.dataset.eunbyeolKey));
         for (const r of records) {
             if (mounted.has(marker(r))) continue;
-            const t=findTarget(r,null); log('Restore target:',r.state,r.slot,!!t); if(t) mount(t,r);
+            const t=findTarget(r,null); if(t) mount(t,r);
         }
     }
     function scheduleRestore(id=routeId()) {
@@ -356,7 +374,7 @@
     }
     wrappedFetch.__eunbyeolWrapped=true;
     PAGE.fetch=wrappedFetch;
-    log('Initialized v0.4.6; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
+    log('Initialized v0.4.7; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
     const onRoute=()=>{ const id=routeId(); if(id!==activeRoute) { activeRoute=id; clearTimeout(restoreTimer); restoreTimer=0; if(id) scheduleRestore(id); } };
     PAGE.addEventListener('popstate',onRoute);
     try { PAGE.navigation?.addEventListener('navigatesuccess',onRoute); } catch {}
