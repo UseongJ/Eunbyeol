@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Eunbyeol Image Restorer
 // @namespace    eunbyeol
-// @version      0.4.5
+// @version      0.4.6
 // @description  Restore persona images in live responses and reopened conversations
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -18,7 +18,7 @@
 // ==/UserScript==
 (() => {
     'use strict';
-    const DEBUG = false;
+    const DEBUG = true;
     const WIDTH = 1276;
     const BASE = 'https://eunbyeol.pages.dev/';
     const CLASS = 'eunbyeol-restored-image';
@@ -69,7 +69,7 @@
                 else old.push(r);
             }
             GM_setValue(key(id), old.slice(-1000));
-            log('Saved records:', rows.length);
+            log('Saved records:', rows.map(r=>({state:r.state,slot:r.slot,hasId:!!r.mid})));
         } catch (e) { warn('Storage error:', e); }
     }
     const cache = new Map();
@@ -121,6 +121,7 @@
     function mount(target, r) {
         if (!target?.isConnected) return false;
         const token = marker(r);
+        log('Mount attempt:',r.state,r.slot,target.tagName);
         if ([...document.querySelectorAll('.'+CLASS)].some(e=>e.dataset.eunbyeolKey===token)) return true;
         const before = target.previousElementSibling;
         const native = [...target.querySelectorAll('img'), ...(before?.matches('img') ? [before] : [])];
@@ -171,7 +172,7 @@
         const mounted=new Set([...area.querySelectorAll('.'+CLASS)].map(e=>e.dataset.eunbyeolKey));
         for (const r of records) {
             if (mounted.has(marker(r))) continue;
-            const t=findTarget(r,null); if(t) mount(t,r);
+            const t=findTarget(r,null); log('Restore target:',r.state,r.slot,!!t); if(t) mount(t,r);
         }
     }
     function scheduleRestore(id=routeId()) {
@@ -210,6 +211,7 @@
         try {
             const data = await response.json();
             const rows = collectHistory(data);
+            log('History extracted:',rows.map(r=>r.state));
             if (rows.length) { save(id,rows); log('History recovered:',rows.length); }
             if (routeId() === id) scheduleRestore(id);
         } catch (e) { warn('History inspection failed:',e); }
@@ -245,6 +247,7 @@
         const reader=response.body.getReader(), decoder=new TextDecoder();
         let buffer='', text='', mid=null,id=initialId,role=null, received=0;
         const rows=[];
+        let eventCount=0, imageChunks=0, textPatches=0, lastSignature='';
         let liveTimer=0, liveRows=[], liveStarted=0;
         const liveMounted=new Set();
         function tryLive(){
@@ -262,6 +265,8 @@
         function queueLive(){
             if(role!=='assistant'||!mid)return;
             const found=images(text);
+            const signature=found.map(h=>h.state+':'+h.slot).join(',');
+            if(signature!==lastSignature){lastSignature=signature;log('Live extracted:',signature||'(none)');}
             if(!found.length)return;
             clearProgress();
             for(const h of found)void load(h.state).catch(()=>{});
@@ -269,7 +274,7 @@
             if(!liveStarted)liveStarted=performance.now();
             if(!liveTimer)liveTimer=setTimeout(tryLive,30);
         }
-        function flush(){if(role==='assistant' && mid) rows.push(...images(text).map(h=>({...h,mid})));text='';}
+        function flush(){if(role==='assistant' && mid){const found=images(text);log('Message flush:',{chars:text.length,hasHost:text.includes('eunbyeol.pages.dev'),states:found.map(h=>h.state)});rows.push(...found.map(h=>({...h,mid})));}text='';}
         function remember(obj){
             if(!obj||typeof obj!=='object')return;
             id=validId(obj.conversation_id)||id;
@@ -290,12 +295,13 @@
                     if(!line.startsWith('data:'))continue;
                     const raw=line.slice(5).trim();if(raw==='[DONE]')continue;
                     let event;try{event=JSON.parse(raw);}catch{continue;}
+                    eventCount++;if(raw.includes('eunbyeol.pages.dev'))imageChunks++;
                     remember(event);remember(event.v);
                     for(const p of Array.isArray(event.v)?event.v:[event]){
                         if(p.p==='')remember(p.v);
                         if(p.p==='/conversation_id')id=validId(p.v)||id;
                         if(role==='assistant' && p.p==='/message/content/parts/0' && typeof p.v==='string'){
-                            if(p.o==='append')text+=p.v;else if(['replace','add'].includes(p.o))text=p.v;
+                            textPatches++;if(p.o==='append')text+=p.v;else if(['replace','add'].includes(p.o))text=p.v;
                             if(text.length>1000000)text=text.slice(0,1000000);
                             queueLive();
                         }
@@ -306,8 +312,9 @@
         finally{
             clearTimeout(liveTimer);flush();clearProgress();reader.cancel().catch(()=>{});
             id=id||routeId();
+            log('Stream summary:',{eventCount,imageChunks,textPatches,hasConversationId:!!id,routeMatches:id===routeId(),states:rows.map(r=>r.state)});
             if(id&&rows.length){save(id,rows);scheduleRestore(id);}
-            if(id===routeId())for(const r of rows){const t=findTarget(r,existing);if(t)mount(t,r);}
+            if(id===routeId())for(const r of rows){const t=findTarget(r,existing);log('Final target:',r.state,r.slot,!!t);if(t)mount(t,r);}
         }
     }
     const originalFetch=PAGE.fetch;
@@ -349,7 +356,7 @@
     }
     wrappedFetch.__eunbyeolWrapped=true;
     PAGE.fetch=wrappedFetch;
-    log('Initialized v0.4.5; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
+    log('Initialized v0.4.6; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
     const onRoute=()=>{ const id=routeId(); if(id!==activeRoute) { activeRoute=id; clearTimeout(restoreTimer); restoreTimer=0; if(id) scheduleRestore(id); } };
     PAGE.addEventListener('popstate',onRoute);
     try { PAGE.navigation?.addEventListener('navigatesuccess',onRoute); } catch {}
