@@ -1,0 +1,314 @@
+// ==UserScript==
+// @name         ChatGPT Eunbyeol Image Restorer
+// @namespace    eunbyeol
+// @version      0.4.1
+// @description  Restore persona images in live responses and reopened conversations
+// @match        https://chatgpt.com/*
+// @match        https://chat.openai.com/*
+// @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      eunbyeol.pages.dev
+// @sandbox      JavaScript
+// @run-at       document-start
+// @noframes
+// @updateURL    https://raw.githubusercontent.com/UseongJ/Eunbyeol/main/eunbyeol.meta.js
+// @downloadURL  https://raw.githubusercontent.com/UseongJ/Eunbyeol/main/eunbyeol.user.js
+// ==/UserScript==
+(() => {
+    'use strict';
+    const DEBUG = false;
+    const WIDTH = 1276;
+    const BASE = 'https://eunbyeol.pages.dev/';
+    const CLASS = 'eunbyeol-restored-image';
+    const PAGE = unsafeWindow;
+    const STATES = new Set('기본 감탄 걱정 고민 기쁨 놀람 당황 도도함 만족 못마땅함 미소 부끄러움 분노 사과 설명 슬픔 아쉬움 업무중 의기양양 자신감 장난 진지함 츤데레 한숨'.split(' '));
+    const log = (...a) => { if (DEBUG) console.log('[Eunbyeol]', ...a); };
+    const warn = (...a) => console.warn('[Eunbyeol]', ...a);
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    const routeId = () => location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1] || null;
+    const validId = x => typeof x === 'string' && uuid.test(x) ? x : null;
+    const key = id => 'eunbyeol:v3:' + id;
+    const norm = s => String(s || '').replace(/[*_\x60#]/g, '').replace(/\s+/g, ' ').trim();
+    function images(text) {
+        text = String(text || '');
+        const re = /^\s*!\[[^\]\r\n]*\]\((https:\/\/eunbyeol\.pages\.dev\/[^)\s]+\.png)\)[ \t]*$/gm;
+        const matches = []; let m;
+        const fences = [...text.matchAll(/^\s*(\x60{3,}|~~~+).*$/gm)].map(x=>x.index);
+        while ((m = re.exec(text))) {
+            if (fences.filter(i=>i<m.index).length % 2) continue;
+            try {
+                const u = new URL(m[1]);
+                const state = decodeURIComponent(u.pathname).slice(1,-4);
+                if (u.origin !== BASE.slice(0,-1) || u.search || u.hash || !STATES.has(state)) continue;
+                matches.push({state,start:m.index,end:re.lastIndex});
+            } catch {}
+        }
+        return matches.map((m,i)=>({state:m.state, slot:i,
+            top:!text.slice(0,m.start).trim(),
+            preview:norm(text.slice(m.end,matches[i+1]?.start)).slice(0,80),
+            messagePreview:norm(text.replace(re,'')).slice(0,80),
+            tail:!text.slice(m.end).trim()}));
+    }
+    function header(text) { return images(text)[0] || null; }
+    function read(id) {
+        if (!validId(id)) return [];
+        try {
+            const rows = GM_getValue(key(id), []);
+            return Array.isArray(rows) ? rows.filter(r => STATES.has(r?.state) && typeof r.preview === 'string') : [];
+        } catch { return []; }
+    }
+    function save(id, rows) {
+        if (!validId(id) || !rows.length) return;
+        try {
+            const old = read(id);
+            for (const r of rows) {
+                const i = old.findIndex(o => r.mid ? (o.mid === r.mid && (o.slot||0)===(r.slot||0)) || (!o.mid && o.state === r.state && o.preview.slice(0,16) === r.preview.slice(0,16)) : !o.mid && o.preview === r.preview && o.state === r.state);
+                if (i >= 0) old[i] = {...old[i], ...r};
+                else old.push(r);
+            }
+            GM_setValue(key(id), old.slice(-1000));
+            log('Saved records:', rows.length);
+        } catch (e) { warn('Storage error:', e); }
+    }
+    const cache = new Map();
+    function load(state) {
+        if (cache.has(state)) return cache.get(state);
+        const p = new Promise((resolve, reject) => GM_xmlhttpRequest({
+            method: 'GET', url: BASE + encodeURIComponent(state) + '.png',
+            responseType: 'blob', anonymous: true, timeout: 10000,
+            onload: async res => {
+                try {
+                    if (res.status !== 200) throw new Error('HTTP ' + res.status);
+                    const b = await createImageBitmap(res.response);
+                    const c = document.createElement('canvas');
+                    c.width = Math.min(WIDTH, b.width);
+                    c.height = Math.round(c.width * b.height / b.width);
+                    c.getContext('2d').drawImage(b, 0, 0, c.width, c.height);
+                    b.close(); resolve(c);
+                } catch (e) { reject(e); }
+            }, onerror: () => reject(new Error('Download failed')),
+            ontimeout: () => reject(new Error('Download timeout'))
+        }));
+        cache.set(state, p);
+        if (cache.size > 6) cache.delete(cache.keys().next().value);
+        p.catch(() => { if (cache.get(state) === p) cache.delete(state); });
+        return p;
+    }
+    const root = () => document.querySelector('main, [role="main"]') || document.body;
+    const selector = 'p,h1,h2,h3,h4,h5,h6,li,div';
+    const snapshot = () => new WeakSet(root()?.querySelectorAll(selector) || []);
+    function blocked(el) {
+        return el.closest('pre,code,textarea,button,[contenteditable="true"],[data-message-author-role="user"],.' + CLASS);
+    }
+    function findTarget(r, existing) {
+        const area=root(); if (!area) return null;
+        const exact=validId(r.mid) && area.querySelector('[data-message-id="'+r.mid+'"]');
+        const scope=exact || area;
+        const needle=norm(r.preview).slice(0,32);
+        if (exact && (r.top || r.slot==null || r.tail)) return exact;
+        if (!needle) return null;
+        const hits=[];
+        for (const el of scope.querySelectorAll(selector)) {
+            if (existing?.has(el) || blocked(el)) continue;
+            if (el.tagName==='DIV' && el.querySelector(selector)) continue;
+            if (norm(el.textContent).startsWith(needle)) hits.push(el);
+        }
+        return hits.length===1 ? hits[0] : null;
+    }
+    function marker(r) { return (r.mid || r.state + ':' + r.preview) + ':' + (r.slot||0); }
+    function mount(target, r) {
+        if (!target?.isConnected) return false;
+        const token = marker(r);
+        if ([...document.querySelectorAll('.'+CLASS)].some(e=>e.dataset.eunbyeolKey===token)) return true;
+        const before = target.previousElementSibling;
+        const native = [...target.querySelectorAll('img'), ...(before?.matches('img') ? [before] : [])];
+        if (native.some(im => im.complete && im.naturalWidth && header('![](' + im.src + ')')?.state === r.state)) return true;
+        const wrap = document.createElement('div');
+        wrap.className = CLASS;
+        wrap.dataset.eunbyeolKey = token;
+        wrap.dataset.eunbyeolPreview = r.state+':'+norm(r.preview).slice(0,16);
+        wrap.style.cssText = 'display:block;width:'+WIDTH+'px;max-width:100%;aspect-ratio:1276/704;margin:0 0 14px;border-radius:10px;overflow:hidden;';
+        const canvas = document.createElement('canvas');
+        canvas.style.cssText = 'display:block;width:100%;height:auto;';
+        canvas.setAttribute('role','img'); canvas.setAttribute('aria-label','은별: '+r.state);
+        let wanted = false, seq = 0;
+        const draw = async () => {
+            const n = ++seq;
+            try {
+                const source = await load(r.state);
+                if (!wrap.isConnected || !wanted || n !== seq) return;
+                canvas.width = source.width; canvas.height = source.height;
+                canvas.getContext('2d').drawImage(source,0,0);
+                if (!canvas.isConnected) wrap.append(canvas);
+                log('Image applied:',r.state);
+            } catch (e) { warn('Image error:',e); }
+        };
+        if (r.tail && !r.top) target.append(wrap); else target.before(wrap);
+        if (viewport) {
+            viewportJobs.set(wrap, visible => {
+                wanted = visible;
+                if (visible) void draw();
+                else { seq++; canvas.remove(); canvas.width = canvas.height = 0; }
+            });
+            viewport.observe(wrap);
+        } else { wanted = true; void draw(); }
+        return true;
+    }
+    const viewportJobs = new WeakMap();
+    const viewport = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+        for (const e of entries) {
+            if (!e.target.isConnected) { viewport.unobserve(e.target); continue; }
+            viewportJobs.get(e.target)?.(e.isIntersecting);
+        }
+    }, {rootMargin:'600px 0px'}) : null;
+    let restoreTimer=0, activeRoute=null, records=[];
+    function restoreOnce(id) {
+        if (!id || id!==routeId()) return;
+        if (activeRoute!==id) { activeRoute=id; records=read(id); }
+        const area=root(); if (!area) return;
+        const mounted=new Set([...area.querySelectorAll('.'+CLASS)].map(e=>e.dataset.eunbyeolKey));
+        for (const r of records) {
+            if (mounted.has(marker(r))) continue;
+            const t=findTarget(r,null); if(t) mount(t,r);
+        }
+    }
+    function scheduleRestore(id=routeId()) {
+        if (!id) return;
+        activeRoute=id; records=read(id);
+        clearTimeout(restoreTimer);
+        restoreTimer=setTimeout(()=>{restoreTimer=0;restoreOnce(id);},250);
+    }
+    let observer;
+    function watchDOM() {
+        if(observer) return;
+        observer=new MutationObserver(changes=>{
+            for(const c of changes) for(const n of c.removedNodes) if(n.nodeType===1){if(n.matches?.('.'+CLASS))viewport?.unobserve(n);for(const w of n.querySelectorAll?.('.'+CLASS)||[])viewport?.unobserve(w);}
+            if (!changes.some(c=>[...c.addedNodes,...c.removedNodes].some(n=>n.nodeType===1 && !n.closest?.('.'+CLASS) && !n.matches?.('.'+CLASS)))) return;
+            if (!restoreTimer) restoreTimer=setTimeout(()=>{restoreTimer=0;restoreOnce(routeId());},350);
+        });
+        if(root()) observer.observe(root(),{childList:true,subtree:true});
+    }
+    function collectHistory(data) {
+        const map = data?.mapping;
+        if (!map || typeof map !== 'object') return [];
+        let nodes = [];
+        if (data.current_node && map[data.current_node]) {
+            const seen = new Set(); let n = data.current_node;
+            while (n && map[n] && !seen.has(n)) { seen.add(n); nodes.push(map[n]); n = map[n].parent; }
+            nodes.reverse();
+        } else return [];
+        return nodes.flatMap(n => {
+            const m = n.message;
+            if (m?.author?.role !== 'assistant') return [];
+            const text = m.content?.parts?.find(x => typeof x === 'string');
+            return images(text).map(h=>({...h,mid:validId(m.id)||validId(n.id)}));
+        });
+    }
+    async function inspectHistory(response,id) {
+        try {
+            const data = await response.json();
+            const rows = collectHistory(data);
+            if (rows.length) { save(id,rows); log('History recovered:',rows.length); }
+            if (routeId() === id) scheduleRestore(id);
+        } catch (e) { warn('History inspection failed:',e); }
+    }
+    let progress=null;
+    function showProgress(state) {
+        if (!document.body) return;
+        if (!progress) {
+            progress=document.createElement('div');
+            progress.style.cssText='position:fixed;bottom:100px;right:20px;width:180px;max-width:25vw;z-index:1000;pointer-events:none;';
+            document.body.append(progress);
+        }
+        const box=progress; box.dataset.state=state;
+        load(state).then(source=>{
+            if(progress!==box || box.dataset.state!==state) return;
+            const c=document.createElement('canvas'); c.width=source.width;c.height=source.height;
+            c.style.cssText='width:100%;height:auto;border-radius:10px;';
+            c.getContext('2d').drawImage(source,0,0);box.replaceChildren(c);
+        }).catch(()=>{});
+    }
+    function clearProgress(){progress?.remove();progress=null;}
+    async function inspectStream(response,existing,initialId) {
+        if (!response.body) return;
+        const reader=response.body.getReader(), decoder=new TextDecoder();
+        let buffer='', text='', mid=null,id=initialId,role=null, received=0;
+        const rows=[];
+        function flush(){if(role==='assistant' && mid) rows.push(...images(text).map(h=>({...h,mid})));text='';}
+        function remember(obj){
+            if(!obj||typeof obj!=='object')return;
+            id=validId(obj.conversation_id)||id;
+            const m=obj.message;if(!m)return;
+            const next=validId(m.id);
+            if(next && next!==mid){flush();mid=next;role=m.author?.role;}
+            if(m.author?.role)role=m.author.role;
+            if(role==='tool')showProgress('업무중');
+            if(role==='assistant' && typeof m.content?.parts?.[0]==='string')text=m.content.parts[0];
+        }
+        showProgress('고민');
+        try {
+            while(received<32*1024*1024){
+                const {value,done}=await reader.read();if(done)break;
+                received+=value.byteLength;buffer+=decoder.decode(value,{stream:true});
+                const lines=buffer.split('\n');buffer=lines.pop()||'';
+                for(const line of lines){
+                    if(!line.startsWith('data:'))continue;
+                    const raw=line.slice(5).trim();if(raw==='[DONE]')continue;
+                    let event;try{event=JSON.parse(raw);}catch{continue;}
+                    remember(event);remember(event.v);
+                    for(const p of Array.isArray(event.v)?event.v:[event]){
+                        if(p.p==='')remember(p.v);
+                        if(p.p==='/conversation_id')id=validId(p.v)||id;
+                        if(role==='assistant' && p.p==='/message/content/parts/0' && typeof p.v==='string'){
+                            if(p.o==='append')text+=p.v;else if(['replace','add'].includes(p.o))text=p.v;
+                            if(text.length>1000000)text=text.slice(0,1000000);
+                            if(header(text))clearProgress();
+                        }
+                    }
+                }
+            }
+        }catch(e){warn('Stream error:',e);}
+        finally{
+            flush();clearProgress();reader.cancel().catch(()=>{});
+            id=id||routeId();
+            if(id&&rows.length){save(id,rows);scheduleRestore(id);}
+            if(id===routeId())for(const r of rows){const t=findTarget(r,existing);if(t)mount(t,r);}
+        }
+    }
+    const originalFetch=PAGE.fetch;
+    if (typeof originalFetch!=='function') { warn('Fetch unavailable'); return; }
+    function wrappedFetch(...args) {
+        let mode='', id=null, existing;
+        try {
+            const req=args[0], u=new URL(typeof req==='string'?req:req.url||String(req),location.href);
+            const method=(args[1]?.method||req?.method||'GET').toUpperCase();
+            if(u.origin===location.origin) {
+                if(method==='POST' && u.pathname.endsWith('/conversation')) {
+                    mode='stream'; id=routeId(); existing=snapshot();
+                } else if(method==='GET') {
+                    id=validId(u.pathname.match(/\/conversation\/([0-9a-f-]{36})\/?$/i)?.[1]);
+                    if(id) mode='history';
+                }
+            }
+        } catch { mode=''; }
+        const result=Reflect.apply(originalFetch,PAGE,args);
+        if(mode) result.then(res=>{
+            if(!res.ok) return;
+            const type=res.headers.get('content-type')||'';
+            if(mode==='stream' && type.includes('text/event-stream')) { log('Stream connected'); void inspectStream(res.clone(),existing,id); }
+            if(mode==='history' && type.includes('json')) { log('History connected'); void inspectHistory(res.clone(),id); }
+        }).catch(e=>warn('Inspection error:',e));
+        return result;
+    }
+    wrappedFetch.__eunbyeolWrapped=true;
+    PAGE.fetch=wrappedFetch;
+    log('Initialized v0.4.1; Fetch hook:',PAGE.fetch.__eunbyeolWrapped===true);
+    const onRoute=()=>{ const id=routeId(); if(id!==activeRoute) { activeRoute=id; clearTimeout(restoreTimer); restoreTimer=0; if(id) scheduleRestore(id); } };
+    PAGE.addEventListener('popstate',onRoute);
+    try { PAGE.navigation?.addEventListener('navigatesuccess',onRoute); } catch {}
+    const start=()=>{scheduleRestore();watchDOM();};
+    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',start,{once:true});
+    else start();
+})();
